@@ -100,7 +100,7 @@ freed_kb=0; del_count=0; skip_count=0
 is_live() {
   local d="$1"
   printf '%s' "$PROCS" | grep -Fq -- "$d" && { echo "process references it"; return 0; }
-  [ -n "$(find "$d" -type f -mmin "-$GRACE" -print -quit 2>/dev/null)" ] \
+  [ -n "$(find "$d" -mmin "-$GRACE" -print -quit 2>/dev/null)" ] \
     && { echo "modified within ${GRACE}m"; return 0; }
   if command -v lsof >/dev/null 2>&1; then
     [ -n "$(lsof -w +D "$d" 2>/dev/null </dev/null | sed -n '2p')" ] \
@@ -112,6 +112,10 @@ is_live() {
 # Pretty name for the log: repo/build and session/scratchpad/dd are ambiguous on
 # their own ("build" x3), so keep the parent for those.
 label() {
+  local r
+  for r in ${REPO_ROOTS[@]+"${REPO_ROOTS[@]}"}; do
+    case "$1" in "${r%/}"/*) echo "${1#"${r%/}"/}"; return ;; esac
+  done
   case "$1" in
     */scratchpad/*|*/build|*/DerivedData|*/.derivedData) echo "$(basename "$(dirname "$1")")/$(basename "$1")" ;;
     *) basename "$1" ;;
@@ -130,34 +134,62 @@ remove_dir() {
 sweep() {
   local d="$1" reason kb human
   [ -d "$d" ] || return
+  # Size first: du walks an 8-16G tree for seconds, and a build that starts in that
+  # window must still be caught by is_live's mtime/lsof checks (PROCS is a snapshot
+  # from startup), so nothing may sit between them and rm.
+  kb=$(du -sk "$d" 2>/dev/null | cut -f1); kb=${kb:-0}
+  human=$(awk -v k="$kb" 'BEGIN { if (k >= 1048576) printf "%.1fG", k/1048576; else printf "%dM", k/1024 }')
   if reason=$(is_live "$d"); then
     say "SKIP  $(label "$d")  — $reason"; skip_count=$((skip_count+1)); return
   fi
-  kb=$(du -sk "$d" 2>/dev/null | cut -f1); kb=${kb:-0}
-  human=$(du -sh "$d" 2>/dev/null | cut -f1)
   if [ "$APPLY" -eq 1 ]; then
     if remove_dir "$d"; then
       say "DEL   $(label "$d")  ($human)"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
     else
-      say "FAIL  $(label "$d")  — became active during delete, left in place"; skip_count=$((skip_count+1))
+      say "FAIL  $(label "$d")  — delete failed (permissions?), may be partly removed"; skip_count=$((skip_count+1))
     fi
   else
     say "WOULD $(label "$d")  ($human)"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
   fi
 }
 
-# Idle by newest file, not the dir's own mtime: LSP and MCP dirs are long-lived and
-# rewritten in place, so their top-level mtime stays old while files inside churn.
-stale() { [ -z "$(find "$1" -type f -mmin "-$2" -print -quit 2>/dev/null)" ]; }
+# Idle by newest file, never the dir's own mtime: a dir's mtime only moves when a
+# direct child is added or removed, so it stays old while files deeper down churn
+# (a Claude session open for days keeps its session-dir mtime from day one).
+# Dirs count too, so a just-created dir with no files yet is not idle.
+stale() { [ -z "$(find "$1" -mmin "-$2" -print -quit 2>/dev/null)" ]; }
+# Last activity inside a dir, for oldest-first ordering. Dirs only: a build that
+# writes or replaces a file bumps its parent dir, and stat-ing every file of a 16G
+# DerivedData tree would make pressure mode crawl.
+last_active() { find "$1" -type d -exec stat -f '%m' {} + 2>/dev/null | sort -n | tail -1; }
 
 # An Xcode derived-data tree, whatever it is named: xcodebuild -derivedDataPath X
 # always creates X/Build or X/Index.noindex. Checking the shape (not the name)
 # keeps us off unrelated build/ dirs (Gradle, JS bundles, ...).
 is_xcode_dd() { [ -d "$1/Build/Products" ] || [ -d "$1/Build/Intermediates.noindex" ] || [ -d "$1/Index.noindex" ]; }
 
+# The Xcode tree(s) in a build dir: the dir itself, or ones nested up to two levels
+# down (build/DerivedData, build/<task>/DerivedData). Only those subtrees are
+# returned, so anything else kept beside them (traces, logs, CSVs) survives. 16G
+# sat unswept in three checkouts laid out like this.
+xcode_dirs_within() {
+  local d="$1" s t
+  [ -L "$d" ] && return 0
+  is_xcode_dd "$d" && { printf '%s\n' "$d"; return; }
+  for s in "$d"/*/; do
+    s=${s%/}; [ -d "$s" ] && [ ! -L "$s" ] || continue
+    if is_xcode_dd "$s"; then printf '%s\n' "$s"; continue; fi
+    for t in "$s"/*/; do
+      t=${t%/}; [ -d "$t" ] && [ ! -L "$t" ] && is_xcode_dd "$t" && printf '%s\n' "$t"
+    done
+  done
+  return 0
+}
+
 # Build dirs inside git checkouts (xcodebuild -derivedDataPath build). Three of these
 # reached 56G unnoticed because nothing looked in ~/Documents. Only top-level dirs of
-# a checkout, only if git ignores them and tracks nothing inside, only Xcode-shaped.
+# a checkout, only if git ignores them and tracks nothing inside, and only the
+# Xcode-shaped trees in them.
 repo_build_dirs() {
   local root repo d name
   for root in ${REPO_ROOTS[@]+"${REPO_ROOTS[@]}"}; do
@@ -165,16 +197,16 @@ repo_build_dirs() {
     while IFS= read -r g; do
       repo=$(dirname "$g")
       for d in "$repo"/*/ "$repo"/.derivedData/; do
-        d=${d%/}; [ -d "$d" ] || continue
+        # A symlinked build dir points outside the checkout: never follow it.
+        d=${d%/}; [ -d "$d" ] && [ ! -L "$d" ] || continue
         name=$(basename "$d")
         case "$name" in
           build|Build|DerivedData|derivedData|.derivedData|dd|dd-*|*-dd|*-derived-data|*-DerivedData) ;;
           *) continue ;;
         esac
-        is_xcode_dd "$d" || continue
         git -C "$repo" check-ignore -q "$name" 2>/dev/null || continue
         [ -z "$(git -C "$repo" ls-files -- "$name" 2>/dev/null | head -1)" ] || continue
-        printf '%s\n' "$d"
+        xcode_dirs_within "$d"
       done
     done < <(find "$root" -maxdepth 3 -name .git -prune -print 2>/dev/null)
   done
@@ -200,19 +232,23 @@ if [ -d "$DD" ]; then
     case "$(basename "$d")" in
       Unsaved_Xcode_Document_*|*.noindex) continue ;;
     esac
-    sweep "$d"
-  done < <(find "$DD" -mindepth 1 -maxdepth 1 -type d -mmin "+$MINS" 2>/dev/null)
+    stale "$d" "$MINS" && sweep "$d"
+  done < <(find "$DD" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
 fi
 
 # Per-task DerivedData from agent runs. Both suffix (foo-dd) and prefix (dd-foo)
-# naming appear in practice, plus assorted -derived-data spellings.
+# naming appear in practice, plus assorted -derived-data spellings. /private/tmp is
+# shared, so a matching name is not enough: the dir must have Xcode's layout.
 tmp_dd_dirs() {
-  find /private/tmp -mindepth 1 -maxdepth 1 -type d \
+  local d
+  while IFS= read -r d; do
+    is_xcode_dd "$d" && printf '%s\n' "$d"
+  done < <(find /private/tmp -mindepth 1 -maxdepth 1 -type d \
     \( -name '*-dd' -o -name 'dd-*' -o -name '*-derived-data' \
        -o -name '*-derivedData' -o -name '*derived-data*' \
-       -o -name 'DerivedData-*' -o -name '*-DerivedData' \) "$@" 2>/dev/null
+       -o -name 'DerivedData-*' -o -name '*-DerivedData' \) "$@" 2>/dev/null)
 }
-while IFS= read -r d; do sweep "$d"; done < <(tmp_dd_dirs -mmin "+$MINS")
+while IFS= read -r d; do stale "$d" "$MINS" && sweep "$d"; done < <(tmp_dd_dirs)
 
 # LSP index: one subdir per project (8-20G each). Treating the whole dir as one unit
 # never fired -- the active project kept it live while an idle 20G sibling sat there.
@@ -266,8 +302,8 @@ if [ "$XCTEST" -eq 1 ] && [ -d "$XCTEST_DIR" ]; then
       if [ -n "$booted" ] && printf '%s\n' "$booted" | grep -Fqx "$(basename "$d")"; then
         say "SKIP  $(basename "$d")  — clone is booted"; skip_count=$((skip_count+1)); continue
       fi
-      sweep "$d"
-    done < <(find "$XCTEST_DIR" -mindepth 1 -maxdepth 1 -type d -mmin "+$MINS" 2>/dev/null)
+      stale "$d" "$MINS" && sweep "$d"
+    done < <(find "$XCTEST_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
   fi
 fi
 
@@ -277,8 +313,8 @@ fi
 if [ "$SCRATCH_HOURS" -gt 0 ] && [ -d "$SCRATCH_ROOT" ]; then
   while IFS= read -r d; do
     case "$(basename "$d")" in "${CLAUDE_SESSION_ID:-__none__}") continue ;; esac
-    sweep "$d"
-  done < <(find "$SCRATCH_ROOT" -mindepth 2 -maxdepth 2 -type d -mmin "+$((SCRATCH_HOURS*60))" 2>/dev/null)
+    stale "$d" "$((SCRATCH_HOURS*60))" && sweep "$d"
+  done < <(find "$SCRATCH_ROOT" -mindepth 2 -maxdepth 2 -type d 2>/dev/null)
   # Build dirs inside sessions that are still open: same idle rule as DerivedData.
   while IFS= read -r d; do
     stale "$d" "$MINS" && sweep "$d"
@@ -312,7 +348,7 @@ if [ "$FLOOR" -gt 0 ] && [ "$(free_gib)" -lt "$FLOOR" ]; then
     [ "$(free_gib)" -ge "$target" ] && { say "PRESSURE: reached $(free_gib)GiB — stopping"; break; }
     case "$(basename "$d")" in Unsaved_Xcode_Document_*|*.noindex) continue ;; esac
     sweep "$d"
-  done < <(pressure_candidates | while IFS= read -r p; do [ -d "$p" ] && stat -f '%m %N' "$p"; done | sort -n)
+  done < <(pressure_candidates | while IFS= read -r p; do [ -d "$p" ] && printf '%s %s\n' "$(last_active "$p")" "$p"; done | sort -n)
   say "PRESSURE: ended at $(free_gib)GiB free"
 fi
 
