@@ -10,6 +10,8 @@
 #                                            #   dirs (build/, DerivedData/, dd-*) in checkouts
 #   xcode-dd-sweep.sh --apply --floor 40 --notify   # macOS alert when still under floor
 #   xcode-dd-sweep.sh --apply --floor 40 --only-when-low   # do nothing unless under floor
+#   xcode-dd-sweep.sh --apply --no-wt        # ignore wt (worktree tool) markers, see below
+#   xcode-dd-sweep.sh --apply --golden-days 30   # keep unused wt package caches longer
 #
 # Threshold is HOURS, not days: this workload creates 8-16G DerivedData dirs
 # several times a day, so a 2-day threshold never fires before the disk fills.
@@ -22,6 +24,15 @@
 # an interrupted SPM xcframework unzip hangs indefinitely on the vanished path.
 # Guard 3 is the one that does most of the real work -- Xcode does not put the
 # DerivedData path in its argv, so only lsof reveals the open workspace.
+#
+# wt (one-command iOS worktrees) awareness, on unless --no-wt:
+#   - DerivedData with a .wt-owner marker whose worktree still exists is trimmed, not
+#     deleted: SourcePackages (an APFS clone wt seeded) survives, so the next build
+#     needs no package resolve. A trimmed folder is not picked again.
+#   - Worktrees removed without `wt rm` (Claude ExitWorktree, git worktree remove):
+#     their DerivedData and shut-down "WT " simulators are deleted, the entry dropped.
+#   - Package caches in WorktreeCache/spm that no live worktree uses are deleted once
+#     unused for --golden-days (14). Nothing wt didn't register is touched.
 
 set -uo pipefail
 
@@ -47,6 +58,11 @@ QUIET=0
 LOG="$HOME/Library/Logs/xcode-dd-sweep.log"
 LOW_STATE="$HOME/Library/Logs/xcode-dd-sweep.lowcount"   # epoch of the last alert
 LOCK="$HOME/Library/Logs/xcode-dd-sweep.lock"
+TMP_ROOT="${XDS_TMP_ROOT:-/private/tmp}"   # overridable for tests only
+XCRUN="${XDS_XCRUN:-xcrun}"
+WT=1                          # 0 (--no-wt) ignores wt markers and registry
+WT_CACHE="${WT_CACHE:-$HOME/Library/Developer/Xcode/WorktreeCache}"
+GOLDEN_DAYS=14
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -63,14 +79,16 @@ while [ $# -gt 0 ]; do
     --only-when-low) ONLY_WHEN_LOW=1; shift ;;
     --notify)   NOTIFY=1; shift ;;
     --quiet)    QUIET=1; shift ;;
-    -h|--help)  sed -n '2,24p' "$0"; exit 0 ;;
+    --no-wt)    WT=0; shift ;;
+    --golden-days) GOLDEN_DAYS="${2:?--golden-days needs a value}"; shift 2 ;;
+    -h|--help)  sed -n '2,35p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "$(dirname "$LOG")"
 say() { [ "$QUIET" -eq 1 ] || printf '%s\n' "$*"; printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
-free_kb()  { df -k /System/Volumes/Data | tail -1 | awk '{print $4}'; }
+free_kb()  { [ -n "${XDS_FREE_KB:-}" ] && { echo "$XDS_FREE_KB"; return; }; df -k /System/Volumes/Data | tail -1 | awk '{print $4}'; }
 free_gib() { echo $(( $(free_kb) / 1048576 )); }
 
 if [ "$ONLY_WHEN_LOW" -eq 1 ]; then
@@ -117,13 +135,51 @@ label() {
     case "$1" in "${r%/}"/*) echo "${1#"${r%/}"/}"; return ;; esac
   done
   case "$1" in
+    "$WT_CACHE"/*) echo "${1#"$WT_CACHE"/}" ;;
     */scratchpad/*|*/build|*/DerivedData|*/.derivedData) echo "$(basename "$(dirname "$1")")/$(basename "$1")" ;;
     *) basename "$1" ;;
   esac
 }
 
+# --- wt markers ---------------------------------------------------------------------------
+jget() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }   # json file, key → value
+# present | away (on a volume that isn't mounted) | gone
+wt_where() {
+  [ -e "$1" ] && { echo present; return; }
+  case "$1" in
+    /Volumes/*/*) local v; v="/Volumes/$(printf '%s' "${1#/Volumes/}" | cut -d/ -f1)"
+                  [ -d "$v" ] || { echo away; return; } ;;
+  esac
+  echo gone
+}
+# DerivedData wt seeded for a worktree that still exists: trim it, keep its packages.
+wt_keep() {
+  [ "$WT" -eq 1 ] && [ -f "$1/.wt-owner" ] || return 1
+  local w; w=$(jget "$1/.wt-owner" worktree)
+  [ -n "$w" ] && [ "$(wt_where "$w")" != gone ]
+}
+# Nothing left to reclaim in a kept folder (already trimmed, or freshly seeded).
+wt_trimmed() {
+  local e
+  for e in "$1"/* "$1"/.[!.]*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    case "${e##*/}" in SourcePackages|.wt-owner|info.plist) ;; *) return 1 ;; esac
+  done
+  return 0
+}
+wt_skip() { wt_keep "$1" && wt_trimmed "$1"; }
+trim_dd() {
+  local e rc=0
+  for e in "$1"/* "$1"/.[!.]*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    case "${e##*/}" in SourcePackages|.wt-owner|info.plist) ;; *) rm -rf "$e" 2>/dev/null || rc=1 ;; esac
+  done
+  return $rc
+}
+
 remove_dir() {
   local d="$1"
+  if wt_keep "$d"; then trim_dd "$d"; return; fi
   # XCTest clones are registered in the device set; let simctl drop the entry too.
   if [ "$(dirname "$d")" = "$XCTEST_DIR" ]; then
     xcrun simctl --set "$XCTEST_DIR" delete "$(basename "$d")" >/dev/null 2>&1 && return 0
@@ -131,25 +187,30 @@ remove_dir() {
   rm -rf "$d" 2>/dev/null
 }
 
-sweep() {
-  local d="$1" reason kb human
+sweep() {  # dir [note for the log]
+  local d="$1" note="${2:+  — $2}" reason kb spkb human verb="DEL  " kept=""
   [ -d "$d" ] || return
   # Size first: du walks an 8-16G tree for seconds, and a build that starts in that
   # window must still be caught by is_live's mtime/lsof checks (PROCS is a snapshot
   # from startup), so nothing may sit between them and rm.
   kb=$(du -sk "$d" 2>/dev/null | cut -f1); kb=${kb:-0}
+  if wt_keep "$d"; then
+    verb="TRIM "; kept=", kept SourcePackages"
+    spkb=$(du -sk "$d/SourcePackages" 2>/dev/null | cut -f1); kb=$(( kb - ${spkb:-0} ))
+  fi
   human=$(awk -v k="$kb" 'BEGIN { if (k >= 1048576) printf "%.1fG", k/1048576; else printf "%dM", k/1024 }')
   if reason=$(is_live "$d"); then
     say "SKIP  $(label "$d")  — $reason"; skip_count=$((skip_count+1)); return
   fi
   if [ "$APPLY" -eq 1 ]; then
     if remove_dir "$d"; then
-      say "DEL   $(label "$d")  ($human)"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
+      say "$verb $(label "$d")  ($human$kept)$note"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
     else
       say "FAIL  $(label "$d")  — delete failed (permissions?), may be partly removed"; skip_count=$((skip_count+1))
     fi
   else
-    say "WOULD $(label "$d")  ($human)"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
+    if [ "$verb" = "TRIM " ]; then verb="WOULD TRIM "; else verb="WOULD"; fi
+    say "$verb $(label "$d")  ($human$kept)$note"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
   fi
 }
 
@@ -227,14 +288,103 @@ say "=== sweep start (mode=$([ $APPLY -eq 1 ] && echo apply || echo dry-run)$([ 
 say "free before: $(df -h /System/Volumes/Data | tail -1 | awk '{print $4}')"
 
 DD="$HOME/Library/Developer/Xcode/DerivedData"
+
+# wt orphans: registered worktrees whose folder is gone (removed by Claude's
+# ExitWorktree or git worktree remove, which bypass `wt rm`). Delete the DerivedData
+# that names the worktree in .wt-owner (liveness guards apply, the idle threshold does
+# not) and its shut-down "WT " simulators; drop the entry once nothing is left. A
+# worktree on a volume that isn't mounted is away, not gone: left alone.
+ORPHAN_DONE=""
+wt_orphans() {
+  local r p d dds seen s u line name state left sims_out="" sims_ok=0
+  if ls "$WT_CACHE"/sims/*.json >/dev/null 2>&1; then
+    sims_out=$("$XCRUN" simctl list devices 2>/dev/null) && printf '%s' "$sims_out" | grep -q '== Devices ==' && sims_ok=1
+  fi
+  for r in "$WT_CACHE"/worktrees/*.json; do
+    [ -f "$r" ] || continue
+    p=$(jget "$r" path); [ -n "$p" ] || continue
+    case "$(wt_where "$p")" in
+      present) continue ;;
+      away) say "SKIP  wt $(basename "$p")  — on a volume that isn't mounted"; continue ;;
+    esac
+    left=0; seen=""
+    dds=$(jget "$r" dd; find "$DD" -mindepth 2 -maxdepth 2 -name .wt-owner 2>/dev/null | sed 's#/\.wt-owner$##')
+    while IFS= read -r d; do
+      [ -n "$d" ] && [ -f "$d/.wt-owner" ] || continue
+      case "$seen" in *"|$d|"*) continue ;; esac; seen="$seen|$d|"
+      [ "$(jget "$d/.wt-owner" worktree)" = "$p" ] || continue
+      sweep "$d" "worktree gone"
+      ORPHAN_DONE="$ORPHAN_DONE|$d|"
+      [ -e "$d" ] && left=1
+    done <<< "$dds"
+    for s in "$WT_CACHE"/sims/*.json; do
+      [ -f "$s" ] && [ "$(jget "$s" worktree)" = "$p" ] || continue
+      u=$(basename "$s" .json)
+      [ "$sims_ok" -eq 1 ] || { say "SKIP  sim $u  — simctl unavailable"; left=1; continue; }
+      line=$(printf '%s\n' "$sims_out" | grep -F "($u)" | head -1)
+      if [ -z "$line" ]; then                       # already deleted by hand
+        if [ "$APPLY" -eq 1 ]; then rm -f "$s"; else left=1; fi; continue
+      fi
+      name=$(printf '%s' "$line" | sed -E "s/^[[:space:]]*(.*) \($u\).*/\1/")
+      state=$(printf '%s' "$line" | sed -E "s/.*\($u\) \(([^)]*)\).*/\1/")
+      case "$name" in
+        "WT "*) ;;
+        *) say "KEEP  sim $name  — not a wt simulator; forgetting it"   # wt never deletes those
+           if [ "$APPLY" -eq 1 ]; then rm -f "$s"; else left=1; fi; continue ;;
+      esac
+      if [ "$state" != Shutdown ]; then
+        say "SKIP  sim $name  — $state"; skip_count=$((skip_count+1)); left=1; continue
+      fi
+      if [ "$APPLY" -eq 1 ]; then
+        if "$XCRUN" simctl delete "$u" >/dev/null 2>&1; then rm -f "$s"; say "DEL   sim $name  — worktree gone"
+        else say "FAIL  sim $name  — simctl delete failed"; left=1; fi
+      else
+        say "WOULD sim $name  — worktree gone"; left=1
+      fi
+    done
+    if [ "$left" -eq 0 ] && [ "$APPLY" -eq 1 ]; then
+      rm -f "$r"; say "DROP  wt $(basename "$p")  — worktree gone"
+    fi
+  done
+}
+[ "$WT" -eq 1 ] && [ -d "$WT_CACHE/worktrees" ] && wt_orphans
+
 if [ -d "$DD" ]; then
   while IFS= read -r d; do
     case "$(basename "$d")" in
       Unsaved_Xcode_Document_*|*.noindex) continue ;;
     esac
+    case "$ORPHAN_DONE" in *"|$d|"*) continue ;; esac
+    wt_skip "$d" && continue
     stale "$d" "$MINS" && sweep "$d"
   done < <(find "$DD" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
 fi
+
+# wt package caches (WorktreeCache/spm/<xcode build>/<pins hash>). One that a live
+# worktree's .wt-owner names is never deleted. Others go once unused for GOLDEN_DAYS:
+# wt touches .last-used on every seed (golden.json's mtime is creation, for older ones).
+# A cache being built has a <hash>.lock beside it.
+wt_goldens() {
+  local used o w g ref
+  used=$( { find "$DD" -mindepth 2 -maxdepth 2 -name .wt-owner 2>/dev/null
+            for o in "$WT_CACHE"/worktrees/*.json; do [ -f "$o" ] && printf '%s/.wt-owner\n' "$(jget "$o" dd)"; done
+          } | while IFS= read -r o; do
+            [ -f "$o" ] || continue
+            w=$(jget "$o" worktree); [ -n "$w" ] && [ -d "$w" ] && jget "$o" golden && echo
+          done)
+  for g in "$WT_CACHE"/spm/*/*/; do
+    g=${g%/}; [ -f "$g/golden.json" ] && [ ! -L "$g" ] || continue
+    case "$g" in *.tmp.*|*.lock) continue ;; esac
+    [ -e "$g.lock" ] && { say "SKIP  $(label "$g")  — being built"; continue; }
+    printf '%s\n' "$used" | grep -Fqx -- "$g" && continue
+    ref="$g/.last-used"; [ -e "$ref" ] || ref="$g/golden.json"
+    [ -n "$(find "$ref" -mtime "-$GOLDEN_DAYS" -print 2>/dev/null)" ] && continue
+    sweep "$g" "no live worktree uses it, unused ${GOLDEN_DAYS}d+"
+  done
+  [ "$APPLY" -eq 1 ] && rmdir "$WT_CACHE"/spm/* 2>/dev/null
+  return 0
+}
+[ "$WT" -eq 1 ] && [ -d "$WT_CACHE/spm" ] && wt_goldens
 
 # Per-task DerivedData from agent runs. Both suffix (foo-dd) and prefix (dd-foo)
 # naming appear in practice, plus assorted -derived-data spellings. /private/tmp is
@@ -243,7 +393,7 @@ tmp_dd_dirs() {
   local d
   while IFS= read -r d; do
     is_xcode_dd "$d" && printf '%s\n' "$d"
-  done < <(find /private/tmp -mindepth 1 -maxdepth 1 -type d \
+  done < <(find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -type d \
     \( -name '*-dd' -o -name 'dd-*' -o -name '*-derived-data' \
        -o -name '*-derivedData' -o -name '*derived-data*' \
        -o -name 'DerivedData-*' -o -name '*-DerivedData' \) "$@" 2>/dev/null)
@@ -347,6 +497,7 @@ if [ "$FLOOR" -gt 0 ] && [ "$(free_gib)" -lt "$FLOOR" ]; then
     d=${line#* }
     [ "$(free_gib)" -ge "$target" ] && { say "PRESSURE: reached $(free_gib)GiB — stopping"; break; }
     case "$(basename "$d")" in Unsaved_Xcode_Document_*|*.noindex) continue ;; esac
+    wt_skip "$d" && continue
     sweep "$d"
   done < <(pressure_candidates | while IFS= read -r p; do [ -d "$p" ] && printf '%s %s\n' "$(last_active "$p")" "$p"; done | sort -n)
   say "PRESSURE: ended at $(free_gib)GiB free"
