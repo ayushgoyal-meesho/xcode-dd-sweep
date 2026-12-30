@@ -10,6 +10,9 @@
 #                                            #   dirs (build/, DerivedData/, dd-*) in checkouts
 #   xcode-dd-sweep.sh --apply --floor 40 --notify   # macOS alert when still under floor
 #   xcode-dd-sweep.sh --apply --floor 40 --only-when-low   # do nothing unless under floor
+#   xcode-dd-sweep.sh --apply --floor 40 --sim-idle 12 --keep-sim 'Signoff*'
+#                                            # under the floor, also erase simulators
+#                                            #   unused for 12h (never 'Signoff*' ones)
 #
 # Threshold is HOURS, not days: this workload creates 8-16G DerivedData dirs
 # several times a day, so a 2-day threshold never fires before the disk fills.
@@ -22,6 +25,14 @@
 # an interrupted SPM xcframework unzip hangs indefinitely on the vanished path.
 # Guard 3 is the one that does most of the real work -- Xcode does not put the
 # DerivedData path in its argv, so only lsof reveals the open workspace.
+#
+# Simulators:
+#   - Every run: a runaway Wallet log (Library/Finance/*.db-wal over 1G) in a shut-down
+#     simulator is deleted; one over 5G in a booted simulator is reported.
+#   - Under the floor, with --sim-idle H: simulators with no app activity for H hours
+#     are shut down and erased, oldest first, after build output. Erase keeps the
+#     device (name, UDID) but wipes its apps, logins and data. --keep-sim NAME (glob,
+#     repeatable) protects one; so does any running process that names it.
 
 set -uo pipefail
 
@@ -47,6 +58,14 @@ QUIET=0
 LOG="$HOME/Library/Logs/xcode-dd-sweep.log"
 LOW_STATE="$HOME/Library/Logs/xcode-dd-sweep.lowcount"   # epoch of the last alert
 LOCK="$HOME/Library/Logs/xcode-dd-sweep.lock"
+TMP_ROOT="${XDS_TMP_ROOT:-/private/tmp}"   # overridable for tests only
+XCRUN="${XDS_XCRUN:-xcrun}"
+SIM_DIR="${XDS_SIM_DIR:-$HOME/Library/Developer/CoreSimulator/Devices}"
+FIN_DEL_GIB=1                 # Finance WAL in a shut-down simulator above this is deleted
+FIN_WARN_GIB=5                # ... and in a booted one above this is reported
+SIM_IDLE=0                    # hours; >0 lets pressure mode erase simulators idle this long
+SIM_MIN_GIB=1                 # simulators smaller than this aren't worth erasing
+KEEP_SIMS=()                  # --keep-sim NAME (repeatable, shell glob): never erased
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -63,14 +82,16 @@ while [ $# -gt 0 ]; do
     --only-when-low) ONLY_WHEN_LOW=1; shift ;;
     --notify)   NOTIFY=1; shift ;;
     --quiet)    QUIET=1; shift ;;
-    -h|--help)  sed -n '2,24p' "$0"; exit 0 ;;
+    --sim-idle) SIM_IDLE="${2:?--sim-idle needs hours}"; shift 2 ;;
+    --keep-sim) KEEP_SIMS+=("${2:?--keep-sim needs a simulator name}"); shift 2 ;;
+    -h|--help)  sed -n "2,$(( $(grep -n '^set -uo pipefail' "$0" | cut -d: -f1) - 2 ))p" "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "$(dirname "$LOG")"
 say() { [ "$QUIET" -eq 1 ] || printf '%s\n' "$*"; printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
-free_kb()  { df -k /System/Volumes/Data | tail -1 | awk '{print $4}'; }
+free_kb()  { [ -n "${XDS_FREE_KB:-}" ] && { echo "$XDS_FREE_KB"; return; }; df -k /System/Volumes/Data | tail -1 | awk '{print $4}'; }
 free_gib() { echo $(( $(free_kb) / 1048576 )); }
 
 if [ "$ONLY_WHEN_LOW" -eq 1 ]; then
@@ -243,7 +264,7 @@ tmp_dd_dirs() {
   local d
   while IFS= read -r d; do
     is_xcode_dd "$d" && printf '%s\n' "$d"
-  done < <(find /private/tmp -mindepth 1 -maxdepth 1 -type d \
+  done < <(find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -type d \
     \( -name '*-dd' -o -name 'dd-*' -o -name '*-derived-data' \
        -o -name '*-derivedData' -o -name '*derived-data*' \
        -o -name 'DerivedData-*' -o -name '*-DerivedData' \) "$@" 2>/dev/null)
@@ -321,6 +342,101 @@ if [ "$SCRATCH_HOURS" -gt 0 ] && [ -d "$SCRATCH_ROOT" ]; then
   done < <(scratch_build_dirs)
 fi
 
+# --- simulators ------------------------------------------------------------------------
+# "udid|state|name" for every simulator in the default device set (XCTest clones live in
+# their own set and are handled above).
+sim_rows() {
+  "$XCRUN" simctl list devices 2>/dev/null </dev/null \
+    | sed -nE 's/^[[:space:]]+(.+) \(([0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})\) \(([^)]+)\).*/\2|\3|\1/p'
+}
+kb_h() { awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1fG", k/1048576; else printf "%dM", k/1024 }'; }
+
+# Runaway Wallet log. The iOS 26.0 simulator's financed daemon can stop checkpointing
+# Library/Finance/finance_cloud.db-wal, which then grows for as long as the simulator
+# is booted: 22G and 16G in two simulators on Dec 30, against 2-3M everywhere else,
+# and nothing else on the disk looked big. In a shut-down simulator nothing has it
+# open, so the WAL and its -shm go: SQLite falls back to the last checkpoint and all
+# that is lost is the simulator's own Wallet data. A booted one can't be touched; it
+# is reported here and in the low-space alert.
+FIN_WARN=""
+sim_finance() {
+  local u state name w kb
+  while IFS='|' read -r u state name; do
+    for w in "$SIM_DIR/$u"/data/Library/Finance/*.db-wal; do
+      [ -f "$w" ] || continue
+      kb=$(du -sk "$w" 2>/dev/null | cut -f1); kb=${kb:-0}
+      if [ "$state" = Shutdown ] && [ "$kb" -ge $((FIN_DEL_GIB*1048576)) ]; then
+        if [ -n "$(lsof -w "$w" 2>/dev/null </dev/null | sed -n '2p')" ]; then
+          say "SKIP  sim $name Wallet log ($(kb_h "$kb"))  — open file handle"; skip_count=$((skip_count+1)); continue
+        fi
+        if [ "$APPLY" -ne 1 ]; then
+          say "WOULD sim $name Wallet log $(basename "$w") ($(kb_h "$kb"))"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
+        elif rm -f "$w" "${w%-wal}-shm"; then
+          say "DEL   sim $name Wallet log $(basename "$w") ($(kb_h "$kb"))  — runaway WAL"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
+        else
+          say "FAIL  sim $name Wallet log  — delete failed"; skip_count=$((skip_count+1))
+        fi
+      elif [ "$state" = Booted ] && [ "$kb" -ge $((FIN_WARN_GIB*1048576)) ]; then
+        say "WARN  sim $name Wallet log $(basename "$w") at $(kb_h "$kb") and growing — shut the simulator down and the next sweep deletes it"
+        FIN_WARN="$FIN_WARN $name ($(kb_h "$kb")),"
+      fi
+    done
+  done < <(sim_rows)
+}
+[ -d "$SIM_DIR" ] && sim_finance
+
+# Last use of a simulator: the newest change to its boot state (device.plist) or to an
+# installed app's bundle, data or app-group container. The rest of a booted
+# simulator's data dir is rewritten by system daemons all the time, so it says nothing.
+sim_last_use() {
+  local d="$SIM_DIR/$1"
+  { stat -f %m "$d/device.plist" 2>/dev/null
+    find "$d/data/Containers/Data/Application" -maxdepth 3 -exec stat -f %m {} + 2>/dev/null
+    find "$d/data/Containers/Bundle/Application" "$d/data/Containers/Shared/AppGroup" \
+      -maxdepth 2 -exec stat -f %m {} + 2>/dev/null
+  } | sort -n | tail -1
+}
+sim_kept() {
+  local k
+  for k in ${KEEP_SIMS[@]+"${KEEP_SIMS[@]}"}; do
+    # shellcheck disable=SC2254  # k is a glob on purpose
+    case "$1" in $k) return 0 ;; esac
+  done
+  return 1
+}
+# A build, test or simctl call aimed at it (xcodebuild -destination id=<udid> or name=<name>).
+sim_named() { printf '%s' "$PROCS" | grep -Fq -e "$1" -e "name=$2"; }
+# "last|udid|state|name", oldest first, for simulators idle past SIM_IDLE hours.
+idle_sims() {
+  local now="$1" u state name last
+  while IFS='|' read -r u state name; do
+    case "$state" in Booted|Shutdown) ;; *) continue ;; esac
+    sim_kept "$name" && continue
+    last=$(sim_last_use "$u"); last=${last:-0}
+    [ $((now - last)) -ge $((SIM_IDLE*3600)) ] && printf '%s|%s|%s|%s\n' "$last" "$u" "$state" "$name"
+  done < <(sim_rows) | sort -n
+}
+erase_sim() {  # udid state name idle-hours
+  local u="$1" state="$2" name="$3" h="$4" kb
+  kb=$(du -sk "$SIM_DIR/$u/data" 2>/dev/null | cut -f1); kb=${kb:-0}
+  [ "$kb" -ge $((SIM_MIN_GIB*1048576)) ] || return 0
+  if sim_named "$u" "$name"; then
+    say "SKIP  sim $name  — a running process names it"; skip_count=$((skip_count+1)); return 0
+  fi
+  if [ "$APPLY" -ne 1 ]; then
+    say "WOULD erase sim $name ($(kb_h "$kb"))  — idle ${h}h, $state"; freed_kb=$((freed_kb+kb)); del_count=$((del_count+1)); return 0
+  fi
+  if [ "$state" = Booted ] && ! "$XCRUN" simctl shutdown "$u" </dev/null >/dev/null 2>&1; then
+    say "FAIL  sim $name  — shutdown failed"; skip_count=$((skip_count+1)); return 0
+  fi
+  if "$XCRUN" simctl erase "$u" </dev/null >/dev/null 2>&1; then
+    say "ERASE sim $name ($(kb_h "$kb"))  — idle ${h}h$([ "$state" = Booted ] && echo ', was booted: shut down first')"
+    freed_kb=$((freed_kb+kb)); del_count=$((del_count+1))
+  else
+    say "FAIL  sim $name  — erase failed"; skip_count=$((skip_count+1))
+  fi
+}
+
 # Pressure mode. The age threshold alone cannot keep up with this workload: it
 # creates 11-16G DerivedData roots every couple of hours and runs six at once, so
 # dirs that are idle but only 2-3h old are what actually fill the disk. When free
@@ -349,6 +465,15 @@ if [ "$FLOOR" -gt 0 ] && [ "$(free_gib)" -lt "$FLOOR" ]; then
     case "$(basename "$d")" in Unsaved_Xcode_Document_*|*.noindex) continue ;; esac
     sweep "$d"
   done < <(pressure_candidates | while IFS= read -r p; do [ -d "$p" ] && printf '%s %s\n' "$(last_active "$p")" "$p"; done | sort -n)
+  # Still short after build output: simulators nobody has used for SIM_IDLE hours,
+  # least recently used first. Last, because they hold logins and app state.
+  if [ "$SIM_IDLE" -gt 0 ] && [ -d "$SIM_DIR" ] && [ "$(free_gib)" -lt "$target" ]; then
+    now=$(date +%s)
+    while IFS='|' read -r last u state name; do
+      [ "$(free_gib)" -ge "$target" ] && { say "PRESSURE: reached $(free_gib)GiB — stopping"; break; }
+      erase_sim "$u" "$state" "$name" $(( (now - last) / 3600 ))
+    done < <(idle_sims "$now")
+  fi
   say "PRESSURE: ended at $(free_gib)GiB free"
 fi
 
@@ -373,6 +498,7 @@ if [ "$NOTIFY" -eq 1 ] && [ "$APPLY" -eq 1 ] && [ "$FLOOR" -gt 0 ]; then
     gap=$NOTIFY_GAP; [ "$(free_gib)" -lt "$CRIT" ] && gap=3600
     if [ $((now - last)) -ge "$gap" ]; then
       msg="$(free_gib) GiB free (floor ${FLOOR}). Sweep freed ~$((freed_kb/1048576)) GiB; ${skip_count} dirs in use. Quit idle Xcode/Claude sessions or simulators."
+      [ -n "$FIN_WARN" ] && msg="$msg Runaway Wallet log in booted simulator:${FIN_WARN%,}; shut it down."
       osascript -e "display notification \"$msg\" with title \"Disk space low\" subtitle \"xcode-dd-sweep\" sound name \"Basso\"" >/dev/null 2>&1
       say "NOTIFY: $msg"
       printf '%s\n' "$now" > "$LOW_STATE"

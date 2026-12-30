@@ -11,6 +11,7 @@ Keeps an iOS dev Mac from filling up with Xcode / agent build output. Runs every
 | LSP index (per project) | `~/.meesho-lsp-derivedData/*` | idle > 12h, or total > 30 GiB |
 | Xcode build dirs in your checkouts | `build/`, `DerivedData/`, `dd-*` at the top of a git checkout (or Xcode output up to two levels inside, e.g. `build/<task>/DerivedData`) | idle > 12h, git-ignored, nothing tracked inside, Xcode-shaped |
 | XCTest simulator clones | `~/Library/Developer/XCTestDevices/*` | idle > 12h, clone not booted, no test running |
+| Runaway Wallet log in a simulator | `<simulator>/data/Library/Finance/*.db-wal` | over 1 GiB and the simulator is shut down |
 | Claude Code session scratch | `/private/tmp/claude-<uid>/*/*` | idle > 48h |
 | Build dirs inside open Claude sessions | `…/scratchpad/<dir>` that looks like DerivedData | idle > 12h |
 
@@ -31,6 +32,25 @@ within minutes. Above the floor that check does nothing and logs nothing.
 
 **Alerts:** a macOS notification as soon as a sweep can't get you back above the
 floor (everything left is in use), then every 6h while it lasts — hourly under 10 GiB.
+
+## Simulators
+
+**Runaway Wallet log.** The iOS 26.0 simulator's Wallet daemon can stop folding its
+log back into its database, so `Library/Finance/finance_cloud.db-wal` grows for as long
+as the simulator is booted (22 GiB and 16 GiB in two simulators, where 2–3 MiB is
+normal). Every sweep deletes one over 1 GiB in a shut-down simulator; only the
+simulator's own Wallet data is lost. One over 5 GiB in a **booted** simulator can't be
+touched, so it's logged as `WARN` and named in the low-space alert: shut that
+simulator down and the next sweep clears it.
+
+**Idle simulators, only when space is low.** If a low-space sweep is still short after
+clearing build output, it **erases** simulators that no app has used for 12 hours
+(`--sim-idle N` to change, `--no-sim-erase` to turn off), least recently used first,
+until there's room again. A booted one is shut down first. Erasing keeps the simulator
+(same name and ID, so anything pointing at it still works) but wipes its apps, logins
+and data. Never erased: simulators you name with `--keep-sim` (a glob, repeatable, e.g.
+`--keep-sim 'Signoff*'`), any simulator a running build or test points at, and ones
+under 1 GiB. "Used" means its boot state changed or an installed app's files changed.
 
 ## Never deletes anything in use
 
@@ -61,6 +81,9 @@ Options:
                              # (keeps your DerivedData/indexes warm until space is short)
 ./install.sh --repos ~/src   # your checkouts live elsewhere (repeatable)
 ./install.sh --no-repos      # don't look inside checkouts
+./install.sh --sim-idle 24   # low space: erase simulators unused 24h (default 12h)
+./install.sh --keep-sim 'Signoff*'   # never erase these simulators (repeatable)
+./install.sh --no-sim-erase  # never erase simulators
 ./install.sh --floor 25      # 256 GB Mac? lower the low-space floor
 ./install.sh --hours 24      # keep idle builds longer
 ./install.sh --no-notify     # no alerts
